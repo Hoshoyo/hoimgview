@@ -31,6 +31,7 @@ void set_tex_nearest()
 static Font_Info font_info;
 
 typedef struct {
+    char* memory;   // owning allocation when data is not owned by stb_image
     char* data;
     char* filename;
     u32   texture;
@@ -48,7 +49,11 @@ r64 os_time_us();
 
 int image_destroy()
 {
-    stbi_image_free(g_image.data);
+    if(g_image.memory)
+        free(g_image.memory);      // raw image, data points inside this block
+    else if(g_image.data)
+        stbi_image_free(g_image.data);
+    g_image.memory = 0;
     g_image.data = 0;
     g_image.filename = 0;
     // TODO(psv): free texture
@@ -58,28 +63,88 @@ int image_destroy()
     return 0;
 }
 
-int image_load(char* filename)
+// Takes ownership of data, which must have been allocated with malloc.
+// Accepts any format stb_image understands, otherwise falls back to the raw
+// layout [s32 width][s32 height][rgba pixels].
+int image_load_from_memory(char* data, int length, char* name)
 {
-    FILE* file = fopen(filename, "rb");
-    if(!file) return -1;
+    if(!data || length <= 0) return -1;
+
     int x = 0, y = 0, comp = 0;
     stbi_set_flip_vertically_on_load(1);
-    g_image.data = stbi_load_from_file(file, &x, &y, &comp, 4);
-    g_image.width = x;
-    g_image.height = y;
-    g_image.filename = filename; // TODO(psv): maybe duplicate the string
-    g_image.texture = batch_texture_create_from_data(g_image.data, x, y);
+    unsigned char* decoded = stbi_load_from_memory((unsigned char*)data, length, &x, &y, &comp, 4);
+
+    if(decoded)
+    {
+        free(data);
+        g_image.memory = 0;
+        g_image.data = (char*)decoded;
+        g_image.width = x;
+        g_image.height = y;
+    }
+    else
+    {
+        char* at = data;
+        if(length < (int)(2 * sizeof(int))) { free(data); return -1; }
+        int width = *(int*)at;
+        at += sizeof(int);
+        int height = *(int*)at;
+        at += sizeof(int);
+
+        if(width <= 0 || height <= 0 ||
+           (s64)width * (s64)height * 4 > (s64)length - (s64)(2 * sizeof(int)))
+        {
+            free(data);
+            return -1;
+        }
+
+        g_image.memory = data;
+        g_image.data = at;
+        g_image.width = width;
+        g_image.height = height;
+    }
+
+    g_image.filename = name;
+    g_image.texture = batch_texture_create_from_data(g_image.data, g_image.width, g_image.height);
     g_image.scale = 1.0f;
     return 0;
 }
 
+int image_load(char* filename)
+{
+    int length = 0;
+    char* data = os_file_read(filename, &length, malloc);
+    if(!data) return -1;
+    return image_load_from_memory(data, length, filename);
+}
+
+int image_load_stdin()
+{
+    int length = 0;
+    char* data = os_stdin_read(&length, malloc);
+    if(!data) return -1;
+    if(length == 0)
+    {
+        printf("Error: no image data on stdin\n");
+        free(data);
+        return -1;
+    }
+    return image_load_from_memory(data, length, "<stdin>");
+}
+
 int init(int argc, char** argv)
 {
-    if(argc > 1)
-    {
-        image_load(argv[1]);
-    }
-    return 0;
+    char* filename = (argc > 1) ? argv[1] : 0;
+
+    // "-" as the filename reads the image from stdin, and so does having
+    // nothing piped in on the command line but stdin redirected.
+    if(filename && strcmp(filename, "-") != 0)
+        return image_load(filename);
+
+    if(filename || os_stdin_is_redirected())
+        return image_load_stdin();
+
+    return -1;
 }
 
 void command_handle()

@@ -29,7 +29,8 @@
 #endif
 
 #elif defined(__APPLE__)
-#include <OpenGL/gl.h> //OS x libs
+#include <OpenGL/gl3.h> //OS x libs
+#include <OpenGL/gl3ext.h>
 #ifndef APIENTRY
 #define APIENTRY
 #endif
