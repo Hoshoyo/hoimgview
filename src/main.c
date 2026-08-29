@@ -40,6 +40,9 @@ typedef struct {
 
     float x, y;
     float scale;
+
+    bool  dragging;       // left button held, panning the image
+    float drag_x, drag_y; // cursor position at the last dragged frame
 } Image;
 
 extern double scroll_y;
@@ -165,6 +168,30 @@ void render(Hobatch_Context* ctx, int ww, int wh)
     if(command.entered)
     {
         command_handle();
+    }
+
+    // Pan the image by holding the left mouse button down. Tracked from the
+    // absolute cursor position each frame rather than from the per-event
+    // deltas, so motion is not lost when several move events land in one frame.
+    {
+        float mx = 0.0f, my = 0.0f;
+        input_mouse_pos(&mx, &my);
+
+        if(input_button_state(INPUT_MOUSE_LBUTTON) && !command.running)
+        {
+            if(g_image.dragging)
+            {
+                g_image.x += mx - g_image.drag_x;
+                g_image.y -= my - g_image.drag_y; // screen y grows downwards, image y upwards
+            }
+            g_image.dragging = true;
+            g_image.drag_x = mx;
+            g_image.drag_y = my;
+        }
+        else
+        {
+            g_image.dragging = false;
+        }
     }
 
     if(!command.running)

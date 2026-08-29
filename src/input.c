@@ -144,7 +144,7 @@ void
 cursor_position_callback(GLFWwindow* window, double xpos, double ypos) {
     istate.mouse.xdiff = (float)xpos - istate.mouse.x;
     istate.mouse.ydiff = (float)ypos - istate.mouse.y;
-    printf("%f %f\n", istate.mouse.xdiff, istate.mouse.ydiff);
+    //printf("%f %f\n", istate.mouse.xdiff, istate.mouse.ydiff);
     istate.mouse.x = (float)xpos;
     istate.mouse.y = (float)ypos;
 }
