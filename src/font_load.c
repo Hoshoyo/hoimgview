@@ -29,9 +29,15 @@ font_load(const s8* filepath, Font_Info* font, s32 pixel_point)
 
   error = FT_New_Face(library, filepath, 0, &font->face);
   if (error == FT_Err_Unknown_File_Format)
+  {
+    FT_Done_FreeType(library);
     return FONT_LOAD_ERROR_FILE_FORMAT;
+  }
   else if (error)
+  {
+    FT_Done_FreeType(library);
     return FONT_LOAD_ERROR_LOADING;
+  }
 
   font->flags = 0;
   if (FT_HAS_VERTICAL(font->face))
@@ -48,6 +54,8 @@ font_load(const s8* filepath, Font_Info* font, s32 pixel_point)
   error = FT_Set_Pixel_Sizes(font->face, 0, pixel_point);
   if (error)
   {
+    FT_Done_Face(font->face);
+    FT_Done_FreeType(library);
     return FONT_LOAD_ERROR_SETTING_PIXEL_SIZE;
   }
 
@@ -135,4 +143,24 @@ font_load(const s8* filepath, Font_Info* font, s32 pixel_point)
   free(font->atlas_data);
 
   return FONT_LOAD_OK;
+}
+
+// Tries every known location of the default font, the first one that loads wins.
+Font_Load_Status
+font_load_default(Font_Info* font, s32 pixel_point)
+{
+  const s8* paths[] = { OS_FONT_SEARCH_PATHS };
+  Font_Load_Status status = FONT_LOAD_ERROR_LOADING;
+
+  for (u32 i = 0; i < sizeof(paths) / sizeof(*paths); ++i)
+  {
+    status = font_load(paths[i], font, pixel_point);
+    if (status == FONT_LOAD_OK)
+    {
+      font->name = paths[i];
+      return status;
+    }
+  }
+
+  return status;
 }

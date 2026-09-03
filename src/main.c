@@ -304,10 +304,10 @@ int main(int argc, char** argv)
     Hobatch_Context ctx = {0};
     batch_init(&ctx);
 
-    Font_Load_Status fi = font_load(OS_DEFAULT_FONT, &font_info, 20);
+    Font_Load_Status fi = font_load_default(&font_info, 20);
     if(fi != FONT_LOAD_OK)
     {
-        printf("Error loading font %d\n", fi);
+        printf("Error loading font %d, none of the search paths could be loaded\n", fi);
         return 1;
     }
 

@@ -1,5 +1,6 @@
 #include "batcher.h"
 #include <stdlib.h>
+#include <stdio.h>
 #include <float.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,7 +54,9 @@ const char vshader[] =
 "    red_alpha_override = v_red_alpha_override;\n"
 "}\n";
 
-const char fshader[] = 
+// GLSL 3.30 forbids indexing a sampler array with a non-constant expression, so the
+// fragment shader is generated at runtime with one switch case per texture unit.
+const char fshader_head[] = 
 "#version 330 core\n"
 "in vec2 o_text_coords;\n"
 "in vec4 o_color;\n"
@@ -66,7 +69,7 @@ const char fshader[] =
 
 "out vec4 color;\n"
 
-"uniform sampler2D u_textures[gl_MaxTextureImageUnits];\n"
+"uniform sampler2D u_textures[%d];\n"
 
 "void main()\n"
 "{\n"
@@ -78,13 +81,34 @@ const char fshader[] =
 "        discard;\n"
 "    }\n"
 "    int index = int(o_texture_index);\n"
-"    vec4 texture_color = texture(u_textures[index], o_text_coords);\n"
+"    vec4 texture_color = vec4(0.0);\n"
+"    switch(index)\n"
+"    {\n";
+
+const char fshader_case[] = 
+"        case %d: texture_color = texture(u_textures[%d], o_text_coords); break;\n";
+
+const char fshader_tail[] = 
+"    }\n"
 "    color = mix(texture_color, o_color, o_blend_factor);\n"
 "    color.a = mix(color.a, texture_color.r * o_color.a, red_alpha_override);\n"
-
-//"color = vec4(1.0,1.0,1.0,0.6);\n"
-
 "}\n";
+
+static char*
+fshader_generate(s32 texture_units, s32* out_length)
+{
+    s32 capacity = (s32)(sizeof(fshader_head) + sizeof(fshader_tail) +
+                         texture_units * (sizeof(fshader_case) + 32) + 64);
+    char* buffer = (char*)calloc(1, capacity);
+
+    s32 length = snprintf(buffer, capacity, fshader_head, texture_units);
+    for(s32 i = 0; i < texture_units; ++i)
+        length += snprintf(buffer + length, capacity - length, fshader_case, i, i);
+    length += snprintf(buffer + length, capacity - length, "%s", fshader_tail);
+
+    *out_length = length;
+    return buffer;
+}
 
 u32
 batch_texture_create_from_data(const char* image_data, s32 width, s32 height)
@@ -107,18 +131,24 @@ batch_texture_create_from_data(const char* image_data, s32 width, s32 height)
 void
 batch_init(Hobatch_Context* ctx)
 {
-    ctx->qshader = shader_load_from_buffer(vshader, fshader, sizeof(vshader)-1, sizeof(fshader)-1);
+    // Query the max number of texture units, the fragment shader is generated from it
+    int texture_units = 0;
+	glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &texture_units);
+    if(texture_units > (s32)ARRAY_LENGTH(ctx->textures))
+        texture_units = (s32)ARRAY_LENGTH(ctx->textures);
+
+    s32 fshader_length = 0;
+    char* fshader = fshader_generate(texture_units, &fshader_length);
+    ctx->qshader = shader_load_from_buffer(vshader, fshader, sizeof(vshader)-1, fshader_length);
+    free(fshader);
 
     ctx->uniform_loc_texture_sampler = glGetUniformLocation(ctx->qshader, "u_textures");
     ctx->uniform_loc_projection_matrix = glGetUniformLocation(ctx->qshader, "u_projection");
 
     glUseProgram(ctx->qshader);
 
-    // Query the max number of texture units
-    int texture_units = 0;
-	glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &texture_units);
-    int texture_samplers[128] = {0};
-    for(s32 i = 0; i < 128; ++i)
+    int texture_samplers[ARRAY_LENGTH(ctx->textures)] = {0};
+    for(s32 i = 0; i < texture_units; ++i)
         texture_samplers[i] = i;
     glUniform1iv(ctx->uniform_loc_texture_sampler, texture_units, texture_samplers);
     ctx->max_texture_units = texture_units;
