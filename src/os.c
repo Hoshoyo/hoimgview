@@ -7,6 +7,7 @@
 #if defined(__linux__)
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 void os_usleep(uint64_t microseconds)
 {
@@ -232,20 +233,14 @@ os_file_read(const char* path, int* file_length, void* (*allocator)(size_t))
 	return buffer;
 }
 
-// Reads the entirety of stdin into a single buffer. Since stdin cannot be
-// seeked to know its length upfront, the buffer grows as needed.
-char*
-os_stdin_read(int* file_length, void* (*allocator)(size_t))
+// Reads the entirety of a stream into a single buffer. Since pipes cannot be
+// seeked to know their length upfront, the buffer grows as needed.
+static char*
+os_stream_read(FILE* stream, const char* name, int* file_length, void* (*allocator)(size_t))
 {
 	size_t capacity = 1024 * 1024;
 	size_t len = 0;
 	char* buffer;
-
-#if defined(_WIN32) || defined(_WIN64)
-	// Without this stdin is translated (CRLF and ^Z as EOF), which corrupts
-	// any binary data piped into it.
-	_setmode(_fileno(stdin), _O_BINARY);
-#endif
 
 	buffer = (char*)allocator((capacity + 1) * sizeof(char));
 	if (buffer == NULL)
@@ -253,7 +248,7 @@ os_stdin_read(int* file_length, void* (*allocator)(size_t))
 
 	for (;;)
 	{
-		len += fread(buffer + len, 1, capacity - len, stdin);
+		len += fread(buffer + len, 1, capacity - len, stream);
 
 		if (len < capacity)
 			break; // end of file or read error
@@ -261,7 +256,7 @@ os_stdin_read(int* file_length, void* (*allocator)(size_t))
 		char* grown = (char*)allocator((capacity * 2 + 1) * sizeof(char));
 		if (grown == NULL)
 		{
-			printf("os_stdin_read: out of memory reading stdin");
+			printf("os_stream_read: out of memory reading %s\n", name);
 			free(buffer);
 			return NULL;
 		}
@@ -271,9 +266,9 @@ os_stdin_read(int* file_length, void* (*allocator)(size_t))
 		capacity *= 2;
 	}
 
-	if (ferror(stdin))
+	if (ferror(stream))
 	{
-		printf("os_stdin_read: could not read stdin");
+		printf("os_stream_read: could not read %s\n", name);
 		free(buffer);
 		return NULL;
 	}
@@ -282,6 +277,105 @@ os_stdin_read(int* file_length, void* (*allocator)(size_t))
 
 	if (file_length)
 		*file_length = (int)len;
+
+	return buffer;
+}
+
+// Reads the entirety of stdin into a single buffer.
+char*
+os_stdin_read(int* file_length, void* (*allocator)(size_t))
+{
+#if defined(_WIN32) || defined(_WIN64)
+	// Without this stdin is translated (CRLF and ^Z as EOF), which corrupts
+	// any binary data piped into it.
+	_setmode(_fileno(stdin), _O_BINARY);
+#endif
+	return os_stream_read(stdin, "stdin", file_length, allocator);
+}
+
+// Runs `program arg` and returns everything it wrote to stdout. The child
+// inherits our stdin and stderr, so it can still prompt on the terminal (e.g.
+// for a password). Fails if the program cannot be started or exits non-zero.
+char*
+os_process_read(const char* program, const char* arg, int* file_length, void* (*allocator)(size_t))
+{
+	char* buffer;
+	int failed;
+
+#if defined(__linux__)
+	int fds[2];
+	if (pipe(fds) == -1)
+	{
+		printf("os_process_read: could not create pipe\n");
+		return NULL;
+	}
+
+	// Anything still buffered would otherwise be written twice, once by each process.
+	fflush(stdout);
+	fflush(stderr);
+
+	pid_t pid = fork();
+	if (pid == -1)
+	{
+		printf("os_process_read: could not fork\n");
+		close(fds[0]);
+		close(fds[1]);
+		return NULL;
+	}
+
+	if (pid == 0)
+	{
+		dup2(fds[1], STDOUT_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		// Executed directly, not through a shell, so the filename needs no quoting.
+		execlp(program, program, arg, (char*)NULL);
+		fprintf(stderr, "os_process_read: could not run %s\n", program);
+		_exit(127);
+	}
+
+	close(fds[1]);
+	FILE* stream = fdopen(fds[0], "rb");
+	if (stream == NULL)
+	{
+		close(fds[0]);
+		waitpid(pid, NULL, 0);
+		return NULL;
+	}
+
+	buffer = os_stream_read(stream, program, file_length, allocator);
+	fclose(stream);
+
+	int status = 0;
+	waitpid(pid, &status, 0);
+	failed = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+#else
+	// Filenames cannot contain double quotes on Windows, so quoting is enough.
+	size_t cmd_len = strlen(program) + strlen(arg) + 8;
+	char* cmd = (char*)malloc(cmd_len);
+	if (cmd == NULL)
+		return NULL;
+	snprintf(cmd, cmd_len, "%s \"%s\"", program, arg);
+
+	fflush(stdout);
+	FILE* stream = _popen(cmd, "rb");
+	free(cmd);
+	if (stream == NULL)
+	{
+		printf("os_process_read: could not run %s\n", program);
+		return NULL;
+	}
+
+	buffer = os_stream_read(stream, program, file_length, allocator);
+	failed = _pclose(stream) != 0;
+#endif
+
+	if (failed)
+	{
+		printf("os_process_read: %s %s failed\n", program, arg);
+		free(buffer);
+		return NULL;
+	}
 
 	return buffer;
 }

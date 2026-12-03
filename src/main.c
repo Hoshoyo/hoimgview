@@ -113,10 +113,33 @@ int image_load_from_memory(char* data, int length, char* name)
     return 0;
 }
 
+static int has_extension(const char* filename, const char* ext)
+{
+    size_t flen = strlen(filename);
+    size_t elen = strlen(ext);
+    if(flen < elen) return 0;
+    const char* a = filename + flen - elen;
+    for(size_t i = 0; i < elen; ++i)
+    {
+        char c = a[i];
+        if(c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if(c != ext[i]) return 0;
+    }
+    return 1;
+}
+
 int image_load(char* filename)
 {
     int length = 0;
-    char* data = os_file_read(filename, &length, malloc);
+    char* data = 0;
+
+    // Encrypted images are decrypted by cryptoview, which writes the plain
+    // image bytes to its stdout.
+    if(has_extension(filename, ".cryv"))
+        data = os_process_read("cryptoview", filename, &length, malloc);
+    else
+        data = os_file_read(filename, &length, malloc);
+
     if(!data) return -1;
     return image_load_from_memory(data, length, filename);
 }
