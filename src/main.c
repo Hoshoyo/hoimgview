@@ -128,6 +128,40 @@ static int has_extension(const char* filename, const char* ext)
     return 1;
 }
 
+// Unless --stateless is given, the cryptoview password is asked once and kept
+// here, to be piped into cryptoview's stdin for every later .cryv file.
+static bool g_stateless;
+static char g_password[512]; // password followed by '\n', as cryptoview reads a line
+static int  g_password_length; // including the '\n', 0 when none is kept
+
+static void password_forget()
+{
+    os_secure_zero(g_password, sizeof(g_password));
+    g_password_length = 0;
+}
+
+static char* cryv_read(char* filename, int* length)
+{
+    // Stateless: cryptoview prompts on the terminal itself, every time.
+    if(g_stateless)
+        return os_process_read("cryptoview", filename, 0, 0, length, malloc);
+
+    if(g_password_length == 0)
+    {
+        int len = os_read_password("Enter password: ", g_password, sizeof(g_password) - 1);
+        if(len < 0)
+        {
+            printf("Error: no terminal to read the cryptoview password from\n");
+            password_forget();
+            return 0;
+        }
+        g_password[len] = '\n';
+        g_password_length = len + 1;
+    }
+
+    return os_process_read("cryptoview", filename, g_password, g_password_length, length, malloc);
+}
+
 int image_load(char* filename)
 {
     int length = 0;
@@ -135,13 +169,23 @@ int image_load(char* filename)
 
     // Encrypted images are decrypted by cryptoview, which writes the plain
     // image bytes to its stdout.
-    if(has_extension(filename, ".cryv"))
-        data = os_process_read("cryptoview", filename, &length, malloc);
+    bool encrypted = has_extension(filename, ".cryv");
+    if(encrypted)
+        data = cryv_read(filename, &length);
     else
         data = os_file_read(filename, &length, malloc);
 
     if(!data) return -1;
-    return image_load_from_memory(data, length, filename);
+    int res = image_load_from_memory(data, length, filename);
+
+    // A wrong password does not make cryptoview fail, it just outputs garbage
+    // that does not decode. Forget the password so the next attempt asks again.
+    if(res != 0 && encrypted && g_password_length > 0)
+    {
+        printf("Error: could not decode %s, wrong password?\n", filename);
+        password_forget();
+    }
+    return res;
 }
 
 int image_load_stdin()
@@ -158,14 +202,206 @@ int image_load_stdin()
     return image_load_from_memory(data, length, "<stdin>");
 }
 
+// Directory browser: shown when a directory is opened instead of a file.
+// Up/Down select, Enter opens the selection, Esc returns from an image to it.
+typedef struct {
+    bool   active;      // the list is showing instead of an image
+    char*  path;        // absolute path of the listed directory, 0 when not browsing
+    char** entries;     // names, directories end with '/'
+    int    count;
+    int    selected;
+    int    scroll;      // first visible entry
+    char   message[512];
+} Dir_View;
+
+static Dir_View g_dir;
+static char* g_open_path; // owned path of the image being shown
+
+// Takes ownership of path (malloc'd). Shows the image, keeping the directory
+// listing around so Esc can return to it.
+static int open_image_owned(char* path)
+{
+    image_destroy();
+    if(image_load(path) != 0)
+    {
+        snprintf(g_dir.message, sizeof(g_dir.message), "Could not open %s", path);
+        free(path);
+        return -1;
+    }
+    free(g_open_path);
+    g_open_path = path;
+    g_image.filename = path;
+    g_image.x = 0.0f;
+    g_image.y = 0.0f;
+    g_dir.active = false;
+    g_dir.message[0] = 0;
+    return 0;
+}
+
+// Lists a directory. When select_name is given, the entry with that name
+// (without the trailing '/') starts selected.
+static int dir_open(const char* path, const char* select_name)
+{
+    char* abs = os_path_absolute(path);
+    if(!abs) return -1;
+
+    int count = 0;
+    char** entries = os_dir_list(abs, &count);
+    if(!entries && count == 0)
+    {
+        // An empty directory also lists as no entries; only fail if it could not be opened.
+        if(!os_is_directory(abs)) { free(abs); return -1; }
+    }
+
+    if(g_dir.entries) os_dir_list_free(g_dir.entries, g_dir.count);
+    free(g_dir.path);
+    g_dir.path = abs;
+    g_dir.entries = entries;
+    g_dir.count = count;
+    // Start past "../" so Enter on a fresh listing opens something inside it.
+    g_dir.selected = (count > 1 && strcmp(entries[0], "../") == 0) ? 1 : 0;
+    g_dir.scroll = 0;
+    g_dir.message[0] = 0;
+    g_dir.active = true;
+
+    if(select_name)
+    {
+        size_t len = strlen(select_name);
+        for(int i = 0; i < count; ++i)
+        {
+            if(strncmp(entries[i], select_name, len) == 0 &&
+               (entries[i][len] == 0 || (entries[i][len] == '/' && entries[i][len + 1] == 0)))
+            {
+                g_dir.selected = i;
+                break;
+            }
+        }
+    }
+
+    image_destroy();
+    return 0;
+}
+
+// Takes ownership of path (malloc'd): lists it if it is a directory,
+// otherwise shows it as an image.
+static int open_path_owned(char* path)
+{
+    if(os_is_directory(path))
+    {
+        int res = dir_open(path, 0);
+        if(res != 0) snprintf(g_dir.message, sizeof(g_dir.message), "Could not open %s", path);
+        free(path);
+        return res;
+    }
+    return open_image_owned(path);
+}
+
+static void dir_activate_selected()
+{
+    if(g_dir.selected < 0 || g_dir.selected >= g_dir.count) return;
+    char* name = g_dir.entries[g_dir.selected];
+
+    if(strcmp(name, "../") == 0)
+    {
+        // Select the directory we came from in the parent's listing.
+        char* current = g_dir.path;
+        char* base = current + strlen(current);
+        while(base > current && base[-1] != '/' && base[-1] != '\\') --base;
+        char* child = strdup(base);
+        char* parent = os_path_join(current, "..");
+        if(parent && child) dir_open(parent, child);
+        free(parent);
+        free(child);
+        return;
+    }
+
+    char* full = os_path_join(g_dir.path, name);
+    if(!full) return;
+    size_t len = strlen(full);
+    if(len > 0 && full[len - 1] == '/')
+    {
+        full[len - 1] = 0;
+        if(dir_open(full, 0) != 0)
+            snprintf(g_dir.message, sizeof(g_dir.message), "Could not open %s", full);
+        free(full);
+        return;
+    }
+    open_image_owned(full);
+}
+
+static void dir_render(Hobatch_Context* ctx, int ww, int wh)
+{
+    float margin = 10.0f;
+    float font_h = (float)font_info.font_size;
+    float line_h = font_h + 6.0f;
+    vec4 clip = (vec4){0, 0, 100000, 100000};
+
+    // Header with the directory path.
+    float y = wh - margin - line_h;
+    batch_render_quad_color_solid(ctx, (vec3){0, y - 4.0f, 0}, ww, line_h + margin + 4.0f, (vec4){0.05f, 0.05f, 0.1f, 1});
+    text_render(ctx, &font_info, g_dir.path, strlen(g_dir.path), 0,
+        (vec2){margin, y + line_h * 0.3f}, clip, (vec4){0.7f, 0.7f, 0.7f, 1});
+    y -= line_h + 4.0f;
+
+    // Leave room at the bottom for the command line / message.
+    float list_bottom = margin + line_h * 2.0f;
+    int visible = (int)((y - list_bottom) / line_h) + 1;
+    if(visible < 1) visible = 1;
+
+    if(g_dir.selected < g_dir.scroll) g_dir.scroll = g_dir.selected;
+    if(g_dir.selected >= g_dir.scroll + visible) g_dir.scroll = g_dir.selected - visible + 1;
+    if(g_dir.scroll < 0) g_dir.scroll = 0;
+
+    if(g_dir.count == 0)
+    {
+        char* empty = "(empty directory)";
+        text_render(ctx, &font_info, empty, strlen(empty), 0,
+            (vec2){margin, y + line_h * 0.3f}, clip, (vec4){0.6f, 0.6f, 0.6f, 1});
+    }
+
+    for(int i = g_dir.scroll; i < g_dir.count && i < g_dir.scroll + visible; ++i, y -= line_h)
+    {
+        char* name = g_dir.entries[i];
+        size_t len = strlen(name);
+        bool is_dir = len > 0 && name[len - 1] == '/';
+
+        if(i == g_dir.selected)
+            batch_render_quad_color_solid(ctx, (vec3){0, y, 0}, ww, line_h, (vec4){0.25f, 0.35f, 0.6f, 1});
+
+        vec4 color = is_dir ? (vec4){0.6f, 0.8f, 1.0f, 1} : (vec4){1, 1, 1, 1};
+        text_render(ctx, &font_info, name, len, 0,
+            (vec2){margin, y + line_h * 0.3f}, clip, color);
+    }
+
+    if(g_dir.message[0])
+    {
+        text_render(ctx, &font_info, g_dir.message, strlen(g_dir.message), 0,
+            (vec2){margin, margin + line_h}, clip, (vec4){1, 0.4f, 0.4f, 1});
+    }
+}
+
 int init(int argc, char** argv)
 {
-    char* filename = (argc > 1) ? argv[1] : 0;
+    char* filename = 0;
+    for(int i = 1; i < argc; ++i)
+    {
+        if(strcmp(argv[i], "--stateless") == 0 || strcmp(argv[i], "-s") == 0)
+            g_stateless = true;
+        else if(!filename)
+            filename = argv[i];
+    }
+
+    if(!g_stateless)
+        os_secure_lock(g_password, sizeof(g_password));
 
     // "-" as the filename reads the image from stdin, and so does having
     // nothing piped in on the command line but stdin redirected.
     if(filename && strcmp(filename, "-") != 0)
+    {
+        if(os_is_directory(filename))
+            return dir_open(filename, 0);
         return image_load(filename);
+    }
 
     if(filename || os_stdin_is_redirected())
         return image_load_stdin();
@@ -178,19 +414,74 @@ void command_handle()
     command.entered = false;
     command.running = false;
 
-    image_destroy();
     command.buffer[command.length] = 0;
     char* str = unicode_to_utf8(command.buffer + 1, command.length - 1);
-    image_load(str);
-    free(str);
+    open_path_owned(str);
     command.length = 0;
 }
 
 void render(Hobatch_Context* ctx, int ww, int wh)
 {
+    // Key events stay pending until read, so read these every frame: otherwise
+    // a press from another mode would fire later, out of context.
+    bool key_enter = input_key_handle_event(GLFW_KEY_ENTER) > 0;
+    bool key_esc   = input_key_handle_event(GLFW_KEY_ESCAPE) > 0;
+    bool key_up    = input_key_handle_event(GLFW_KEY_UP) > 0;
+    bool key_down  = input_key_handle_event(GLFW_KEY_DOWN) > 0;
+    bool key_pgup  = input_key_handle_event(GLFW_KEY_PAGE_UP) > 0;
+    bool key_pgdn  = input_key_handle_event(GLFW_KEY_PAGE_DOWN) > 0;
+    bool key_home  = input_key_handle_event(GLFW_KEY_HOME) > 0;
+    bool key_end   = input_key_handle_event(GLFW_KEY_END) > 0;
+
     if(command.entered)
     {
+        key_enter = false; // that Enter submitted the command
         command_handle();
+    }
+
+    if(key_esc && command.running)
+    {
+        // Cancel the command being typed.
+        command.running = false;
+        command.length = 0;
+        key_esc = false;
+    }
+
+    if(g_dir.active)
+    {
+        if(!command.running)
+        {
+            double scroll = input_mouse_scroll_handle().y;
+            int page = (int)((wh - 3.0f * font_info.font_size) / (font_info.font_size + 6.0f));
+            if(page < 1) page = 1;
+
+            if(key_up || scroll > 0.0)   g_dir.selected--;
+            if(key_down || scroll < 0.0) g_dir.selected++;
+            if(key_pgup) g_dir.selected -= page;
+            if(key_pgdn) g_dir.selected += page;
+            if(key_home) g_dir.selected = 0;
+            if(key_end)  g_dir.selected = g_dir.count - 1;
+            if(g_dir.selected >= g_dir.count) g_dir.selected = g_dir.count - 1;
+            if(g_dir.selected < 0) g_dir.selected = 0;
+
+            if(key_enter) dir_activate_selected();
+        }
+
+        if(g_dir.active)
+        {
+            dir_render(ctx, ww, wh);
+            text_render_unicode(ctx, &font_info, command.buffer, command.length,
+                0, (vec2){10, 10}, (vec4){0, 0, 100000, 100000}, (vec4){1,1,1,1});
+            return;
+        }
+    }
+    else if(key_esc && g_dir.path)
+    {
+        // Back to the directory the image was opened from.
+        image_destroy();
+        g_dir.active = true;
+        dir_render(ctx, ww, wh);
+        return;
     }
 
     // Pan the image by holding the left mouse button down. Tracked from the
@@ -370,5 +661,6 @@ int main(int argc, char** argv)
 
         glfwSwapBuffers(window);
 	}
+    password_forget();
 	return 0;
 }
